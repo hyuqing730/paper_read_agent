@@ -1,5 +1,4 @@
 .env
-.env.example
 .venv
 .agents
 .codex
@@ -12,6 +11,7 @@ data/temp_pdfs/*.pdf
 data/papers/*.pdf
 data/parsed/*.json
 data/parsed/*.xml
+data/chroma_db/
 *.csv
 
 
