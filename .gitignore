@@ -1,0 +1,17 @@
+.env
+.env.example
+.venv
+.agents
+.codex
+__pycache__/
+.pytest_cache/
+*.pyc
+data/*.db
+data/*.db-*
+data/temp_pdfs/*.pdf
+data/papers/*.pdf
+data/parsed/*.json
+data/parsed/*.xml
+*.csv
+
+
