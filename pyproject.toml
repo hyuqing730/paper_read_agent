@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "paper-scout"
+version = "0.3.0"
+description = "Traceable conference paper retrieval and title/abstract screening"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "httpx>=0.28,<1", "beautifulsoup4>=4.12,<5", "lxml>=5.3,<7",
+  "python-dotenv>=1,<2", "pydantic>=2.10,<3", "openai>=1.90,<3",
+  "rank-bm25>=0.2.2,<1", "rapidfuzz>=3.12,<4", "PyYAML>=6,<7",
+]
+
+[project.optional-dependencies]
+ui = ["streamlit>=1.46,<2", "pandas>=2.2,<3"]
+semantic = ["sentence-transformers>=3,<4", "chromadb>=0.5,<1", "numpy>=1.26,<2"]
+dev = ["pytest>=8,<10", "pyflakes>=3,<5", "build>=1"]
+
+[project.scripts]
+paper-scout = "paper_scout.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

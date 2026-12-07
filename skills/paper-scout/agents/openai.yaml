@@ -1,0 +1,4 @@
+interface:
+  display_name: "PaperScout 论文筛选"
+  short_description: "检索会议论文、补全摘要并按研究标准筛选，保留证据与可续跑记录"
+  default_prompt: "使用 $paper-scout 按我的研究目标检索会议论文，依据标题摘要筛选并导出带证据的候选清单。"

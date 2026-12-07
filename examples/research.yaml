@@ -1,0 +1,15 @@
+project_name: graph-anomaly
+research_goal: 找出利用自监督学习进行图异常检测的方法
+conferences: [ICLR, NeurIPS]
+years: [2024, 2025]
+include_criteria: 自监督学习；图异常检测
+exclude_criteria: 只做图分类且没有异常检测任务
+required_keywords: graph, anomaly
+optional_keywords: self-supervised, contrastive
+synonyms: outlier detection
+method_taxonomy: "自监督: self-supervised, contrastive learning"
+include_no_abstract: true
+top_k: 500
+prefilter_limit: 500
+prompt_version: v1
+retrieval: hybrid

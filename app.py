@@ -3,16 +3,14 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
-from config import (
+from paper_scout.config import (
     CONFERENCES,
     DB_PATH,
     EMBEDDING_MODEL_NAME,
-    LLM_BASE_URL,
     LLM_MODEL,
     YEARS,
 )
-from database import (
-    get_config_version,
+from paper_scout.database import (
     get_papers_needing_enrichment,
     get_vector_index_status,
     init_db,
@@ -22,25 +20,22 @@ from database import (
     list_screening_records,
     list_source_runs,
     load_papers,
-    record_source_run,
     save_project_version,
     set_manual_review,
-    update_vector_index_status,
-    upsert_papers,
 )
-from exporters import build_export_tables, build_export_zip, csv_bytes
-from llm_screening import batch_abstract_screen, configured as llm_configured
-from metadata_enrichment import enrich_batch, provider_names_for_mode
-from paper_sources import fetch_source_result, NoAcceptedListError, SourceError
-from prefilter import high_recall_prefilter, save_prefilter_results
-from utils import now_iso
-from vector_store import build_index, index_status, rebuild_index, search as vector_search
+from paper_scout.exporters import build_export_tables, build_export_zip, csv_bytes
+from paper_scout.llm_screening import configured as llm_configured, screening_counts
+from paper_scout.metadata_enrichment import enrich_batch, provider_names_for_mode
+from paper_scout.paper_sources import fetch_source_result
+from paper_scout.workflow import sync_sources, prepare_index, retrieve_candidates, screen_candidates
+from paper_scout.decisions import decision_groups
+from paper_scout.vector_store import index_status, rebuild_index
 
-st.set_page_config(page_title="PaperScout V2", page_icon="📚", layout="wide")
+st.set_page_config(page_title="PaperScout", page_icon="📚", layout="wide")
 init_db()
 
-st.title("PaperScout 分阶段证据筛选 Agent V2")
-st.caption("七个顶会 | 2024-2026 | 论文池 + 摘要补全 | 标题摘要向量粗筛 | MiMo 标题摘要细筛 | 最终候选导出")
+st.title("PaperScout 论文检索与标题摘要筛选")
+st.caption("七个顶会 | 2024-2026 | 论文池 + 摘要补全 | 标题摘要向量粗筛 | LLM 标题摘要细筛 | 最终候选导出")
 
 PAGES = [
     "1. 数据源状态",
@@ -49,7 +44,7 @@ PAGES = [
     "4. 构建 / 更新向量索引",
     "5. 创建筛选项目与版本",
     "6. 语义 + BM25 高召回粗检索",
-    "7. MiMo 标题摘要细筛",
+    "7. LLM 标题摘要细筛",
     "8. 最终结果与导出",
 ]
 page = st.sidebar.radio("功能", PAGES)
@@ -69,7 +64,7 @@ def choose_config(key: str):
         return None
     version_labels = {f"v{v['version']} | {v['prompt_version']} | {v['created_at']}": v for v in versions}
     version_label = st.selectbox("标准版本", list(version_labels), key=f"version_{key}")
-    return version_labels[version_label]
+    return {**version_labels[version_label], "project_name": project["project_name"]}
 
 
 def record_table(records: list[dict], columns: list[str] | None = None):
@@ -79,7 +74,7 @@ def record_table(records: list[dict], columns: list[str] | None = None):
     df = pd.DataFrame(records)
     if columns:
         df = df[[c for c in columns if c in df.columns]]
-    st.dataframe(df, use_container_width=True, hide_index=True)
+    st.dataframe(df, width="stretch", hide_index=True)
 
 
 STATUS_COLORS = {
@@ -122,57 +117,12 @@ def source_status_table(records: list[dict]):
         color = STATUS_COLORS.get(row.get("status", ""), "")
         return [f"background-color: {color}" if color else "" for _ in row]
 
-    st.dataframe(df.style.apply(style_status, axis=1), use_container_width=True, hide_index=True)
-
-
-def record_fetch_run(conf: str, year: int, result, started: str, counts: dict | None = None) -> dict:
-    counts = counts or {"inserted": 0, "updated": 0, "skipped": 0}
-    status = result.status
-    message = result.error_message or ""
-    record_source_run(
-        conf,
-        year,
-        status,
-        result.filtered_count,
-        counts.get("inserted", 0),
-        counts.get("updated", 0),
-        counts.get("skipped", 0),
-        0 if status in {"success", "partial_success", "needs_verification", "empty_after_filter"} else 1,
-        message,
-        started,
-        source_url=result.source_url,
-        http_status=result.http_status,
-        raw_count=result.raw_count,
-        filtered_count=result.filtered_count,
-        error_type=result.error_type,
-        error_message=result.error_message,
-        response_content_type=result.response_content_type,
-        elapsed_seconds=result.elapsed_seconds,
-        adapter_name=result.adapter_name,
-        adapter_version=result.adapter_version,
-        checked_at=result.checked_at,
-    )
-    return {
-        "conference": conf,
-        "year": year,
-        "status": status,
-        "source_url": result.source_url,
-        "http_status": result.http_status,
-        "raw_count": result.raw_count,
-        "filtered_count": result.filtered_count,
-        "saved_count": counts.get("inserted", 0) + counts.get("updated", 0) + counts.get("skipped", 0),
-        "inserted": counts.get("inserted", 0),
-        "updated": counts.get("updated", 0),
-        "skipped": counts.get("skipped", 0),
-        "error_type": result.error_type or "",
-        "error_message": result.error_message or "",
-        "elapsed_seconds": result.elapsed_seconds,
-    }
+    st.dataframe(df.style.apply(style_status, axis=1), width="stretch", hide_index=True)
 
 
 def page_info(uses_mimo: bool, has_cost: bool, processing: int, completed: int, failed: int, can_resume: bool):
     cols = st.columns(5)
-    cols[0].metric("调用 MiMo", "是" if uses_mimo else "否")
+    cols[0].metric("调用 LLM", "是" if uses_mimo else "否")
     cols[1].metric("产生 API 费用", "是" if has_cost else "否")
     cols[2].metric("本次处理", processing)
     cols[3].metric("已完成", completed)
@@ -199,9 +149,9 @@ if page == PAGES[0]:
     st.markdown(f"数据库：`{DB_PATH}`")
 
     if llm_configured():
-        st.success("MiMo / OpenAI 兼容接口已配置")
+        st.success("LLM / OpenAI 兼容接口已配置")
     else:
-        st.warning("MiMo / OpenAI 兼容接口未配置（.env 中设置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）")
+        st.warning("LLM / OpenAI 兼容接口未配置（.env 中设置 LLM_BASE_URL / LLM_API_KEY / LLM_MODEL）")
 
     summary = library_summary()
     if summary:
@@ -257,59 +207,22 @@ if page == PAGES[0]:
 # =========================================================================
 elif page == PAGES[1]:
     st.subheader("更新 accepted 论文库")
-    st.info("此步骤只获取论文元数据目录，不逐篇访问详情页。不调用 MiMo，不下载 PDF。每 50 篇立即写入数据库。")
+    st.info("此步骤只获取论文元数据目录，不逐篇访问详情页。不调用 LLM，不下载 PDF。每 50 篇立即写入数据库。")
     page_info(uses_mimo=False, has_cost=False, processing=0, completed=0, failed=0, can_resume=True)
 
     c1, c2 = st.columns(2)
     conferences = c1.multiselect("会议", CONFERENCES, default=CONFERENCES)
     years = c2.multiselect("年份", YEARS, default=YEARS)
-    timeout_per_group = int(c2.number_input("每组超时(秒)", 30, 600, 300, 30))
 
     if st.button("更新所选会议与年份", type="primary"):
-        tasks = [(conf, year) for conf in conferences for year in years]
         bar = st.progress(0)
         status = st.empty()
-        summary: list[dict] = []
 
-        for index, (conf, year) in enumerate(tasks, start=1):
-            started = now_iso()
-            status.write(f"正在获取 {conf} {year}（{index}/{len(tasks)}）")
-            try:
-                fetch_result = fetch_source_result(conf, year)
-                records = fetch_result.papers
-                # Process in batches of 50
-                batch_size = 50
-                total_inserted = 0
-                total_updated = 0
-                total_skipped = 0
-                for batch_start in range(0, len(records), batch_size):
-                    batch = records[batch_start:batch_start + batch_size]
-                    result = upsert_papers(batch)
-                    total_inserted += result["inserted"]
-                    total_updated += result["updated"]
-                    total_skipped += result["skipped"]
-                    status.write(f"{conf} {year}: {batch_start + len(batch)}/{len(records)} 篇已保存")
-                summary.append(record_fetch_run(
-                    conf,
-                    year,
-                    fetch_result,
-                    started,
-                    {"inserted": total_inserted, "updated": total_updated, "skipped": total_skipped},
-                ))
-            except NoAcceptedListError as exc:
-                record_source_run(conf, year, "needs_verification", 0, 0, 0, 0, 0, str(exc), started, error_type="legacy_no_accepted_list", error_message=str(exc))
-                summary.append({
-                    "conference": conf, "year": year, "status": "needs_verification",
-                    "raw_count": 0, "filtered_count": 0, "saved_count": 0, "error_type": "legacy_no_accepted_list", "error_message": str(exc),
-                })
-            except (SourceError, Exception) as exc:
-                record_source_run(conf, year, "request_failed", 0, 0, 0, 0, 1, str(exc), started, error_type=exc.__class__.__name__, error_message=str(exc))
-                summary.append({
-                    "conference": conf, "year": year, "status": "request_failed",
-                    "raw_count": 0, "filtered_count": 0, "saved_count": 0, "error_type": exc.__class__.__name__, "error_message": str(exc),
-                })
-            bar.progress(index / max(len(tasks), 1))
-        status.empty()
+        def progress(index, total, row):
+            bar.progress(index / max(total, 1))
+            status.write(f"{row['conference']} {row['year']}: {row['status']}")
+
+        summary = sync_sources(conferences, years, progress=progress)
         record_table(summary)
         st.download_button("导出本次更新状态", csv_bytes(summary), "source_update_status.csv", "text/csv")
 
@@ -323,7 +236,7 @@ elif page == PAGES[1]:
 # =========================================================================
 elif page == PAGES[2]:
     st.subheader("补全摘要与 DOI")
-    st.write("依次尝试会议官方详情页、OpenAlex、Semantic Scholar、Crossref 和 arXiv。不调用 MiMo，不下载或解析 PDF。")
+    st.write("依次尝试会议官方详情页、OpenAlex、Semantic Scholar、Crossref 和 arXiv。不调用 LLM，不下载或解析 PDF。")
     page_info(uses_mimo=False, has_cost=False, processing=0, completed=0, failed=0, can_resume=True)
 
     c1, c2, c3 = st.columns(3)
@@ -362,7 +275,7 @@ elif page == PAGES[2]:
 # =========================================================================
 elif page == PAGES[3]:
     st.subheader("构建 / 更新向量索引")
-    st.write("使用 sentence-transformers 本机嵌入，不调用 MiMo，不产生 API 费用。")
+    st.write("使用 sentence-transformers 本机嵌入，不调用 LLM，不产生 API 费用。")
     page_info(uses_mimo=False, has_cost=False, processing=0, completed=0, failed=0, can_resume=True)
     st.caption(f"嵌入模型：{EMBEDDING_MODEL_NAME}")
 
@@ -381,24 +294,21 @@ elif page == PAGES[3]:
     if col1.button("增量更新索引", type="primary", disabled=not papers):
         bar = st.progress(0)
         status = st.empty()
-        total = len(papers)
-        for i, p in enumerate(papers):
-            build_index([p])
-            if (i + 1) % 50 == 0 or i == total - 1:
-                bar.progress((i + 1) / max(total, 1))
-                status.write(f"已处理 {i + 1}/{total} 篇")
-        status.success("增量更新完成")
-        # Update status per conference/year
-        for conf in conferences:
-            for year in years:
-                subset = [p for p in papers if p["conference"] == conf and p["year"] == year]
-                if subset:
-                    embedding_src = "title_abstract" if any((p.get("abstract") or "").strip() for p in subset) else "title_only"
-                    update_vector_index_status(conf, year, len(subset), embedding_src, "built")
+        def progress(index, total, result):
+            bar.progress(index / max(total, 1))
+            status.write(f"已处理 {index}/{total} 篇")
+        try:
+            result = prepare_index(papers, progress=progress)
+            st.success(f"增量更新完成：{result}")
+        except Exception as exc:
+            st.error(str(exc))
 
-    if col2.button("重建全部索引"):
-        if st.checkbox("确认重建？将删除现有索引", key="confirm_rebuild"):
-            result = rebuild_index(papers)
+    confirm_rebuild = st.checkbox("确认重建？将删除当前模型的全部索引", key="confirm_rebuild")
+    if col2.button("重建全部索引", disabled=not confirm_rebuild):
+        result = rebuild_index(load_papers())
+        if result.get("errors"):
+            st.error(str(result))
+        else:
             st.success(f"重建完成：{result}")
 
     db_status = get_vector_index_status()
@@ -436,10 +346,11 @@ elif page == PAGES[4]:
         years = c7.multiselect("年份", YEARS, default=YEARS)
         top_k = int(c8.number_input("粗检索 Top-K", 100, 10000, 500, 100))
         c9, c10, c11 = st.columns(3)
-        include_no_abstract = c9.checkbox("包含无摘要论文", False)
+        include_no_abstract = c9.checkbox("包含无摘要论文", True)
         prefilter_limit = int(c10.number_input("预筛最大候选数", 1, 50000, 500, 100))
         prompt_version = c11.text_input("prompt_version", "v1")
         screening_prompt = st.text_area("额外筛选提示", default_prompt)
+        retrieval = st.selectbox("检索模式", ["hybrid", "lexical"], help="hybrid 需要语义依赖；lexical 仅使用 BM25 和关键词。")
         submitted = st.form_submit_button("保存为新版本", type="primary")
     if submitted:
         if not project_name.strip():
@@ -464,6 +375,7 @@ elif page == PAGES[4]:
                 "prefilter_limit": prefilter_limit,
                 "top_k": top_k,
                 "screening_prompt": screening_prompt,
+                "retrieval": retrieval,
                 "prompt_version": prompt_version,
                 "model_provider": "OpenAI-compatible",
                 "model_name": LLM_MODEL,
@@ -482,7 +394,7 @@ elif page == PAGES[4]:
 # =========================================================================
 elif page == PAGES[5]:
     st.subheader("语义 + BM25 + 关键词高召回粗检索")
-    st.info("使用本地语义向量 + BM25 + 关键词匹配三路加权合并。不调用 MiMo，不产生 API 费用。")
+    st.info("使用本地语义向量 + BM25 + 关键词匹配三路加权合并。不调用 LLM，不产生 API 费用。")
     page_info(uses_mimo=False, has_cost=False, processing=0, completed=0, failed=0, can_resume=True)
 
     config = choose_config("recall")
@@ -490,40 +402,30 @@ elif page == PAGES[5]:
         papers = load_papers(config["conferences"], config["years"])
         st.write(f"论文库范围：{len(papers)} 篇")
 
-        # Run semantic search first
-        if st.button("运行语义搜索", type="primary", disabled=not papers):
-            with st.spinner("正在执行语义向量搜索..."):
-                query = f"{config.get('research_goal', '')} {config.get('required_keywords', '')} {config.get('method_taxonomy', '')}"
-                semantic_results = vector_search(
-                    query=query,
-                    top_k=config.get("top_k", 500),
-                    conference_filter=config.get("conferences"),
-                    year_filter=config.get("years"),
-                )
-            st.success(f"语义搜索完成，找到 {len(semantic_results)} 篇候选")
-
-            with st.spinner("正在执行 BM25 + 关键词合并..."):
-                rows = high_recall_prefilter(papers, config, semantic_results)
-                save_prefilter_results(config, rows)
-            st.success(f"已保存 {len(rows)} 篇候选。粗检索只产生候选集，不输出最终结论。")
-            record_table(
-                rows[:200],
-                ["conference", "year", "title", "combined_recall_score", "semantic_score", "bm25_score", "keyword_score",
-                 "matched_keywords", "matched_synonyms", "prefilter_decision", "title_screen_decision", "next_check"],
-            )
-            st.download_button("导出粗检索候选", csv_bytes(rows), "recall_candidates.csv", "text/csv")
+        retrieval = config.get("retrieval", "hybrid")
+        st.caption(f"当前版本检索模式：{retrieval}；修改模式需保存新标准版本。")
+        if st.button("运行粗检索", type="primary", disabled=not papers):
+            try:
+                with st.spinner("正在检索并保存候选..."):
+                    result = retrieve_candidates(config, retrieval)
+                st.success(f"已保存 {result['candidate_count']} 条记录，缺摘要 {result['missing_abstract_count']} 篇。")
+                rows = list_screening_records(config["id"])
+                record_table(rows[:200])
+                st.download_button("导出粗检索候选", csv_bytes(rows), "recall_candidates.csv", "text/csv")
+            except Exception as exc:
+                st.error(str(exc))
 
 # =========================================================================
-# PAGE 7: MiMo abstract screening
+# PAGE 7: LLM abstract screening
 # =========================================================================
 elif page == PAGES[6]:
-    st.subheader("MiMo 标题摘要细筛")
+    st.subheader("LLM 标题摘要细筛")
     page_info(uses_mimo=True, has_cost=True, processing=0, completed=0, failed=0, can_resume=True)
 
     config = choose_config("abstract")
     if config:
         records = list_screening_records(config["id"])
-        candidates = [r for r in records if r.get("prefilter_decision") in {"PREFILTER_INCLUDED", "PREFILTER_PENDING"}]
+        candidates = [r for r in records if r.get("prefilter_decision") in {"PREFILTER_INCLUDED", "PREFILTER_PENDING", "PREFILTER_MISSING_ABSTRACT"} and not (r.get("manual_decision") or r.get("final_decision"))]
         missing = [r for r in candidates if not (r.get("abstract") or "").strip()]
         ready = [r for r in candidates if (r.get("abstract") or "").strip()]
 
@@ -531,11 +433,12 @@ elif page == PAGES[6]:
         c1.metric("粗检索候选", len(candidates))
         c2.metric("有摘要", len(ready))
         c3.metric("无摘要（不调用 LLM）", len(missing))
-        c4.metric("需新调用", len(ready))
-        c5.metric("已缓存", sum(1 for r in ready if r.get("abstract_reason")))
-        st.caption("无摘要论文：固定标记为'待补摘要'，不调用 MiMo，不得最终排除。")
+        counts = screening_counts(candidates, config)
+        c4.metric("需新调用", counts["pending"])
+        c5.metric("已缓存", counts["cached"])
+        st.caption("无摘要论文：固定标记为'待补摘要'，不调用 LLM，不得最终排除。")
 
-        max_items = int(st.number_input("本次最多调用 MiMo", 1, max(1, len(ready)), min(200, max(1, len(ready)))))
+        max_items = int(st.number_input("本次最多调用 LLM", 1, max(1, len(ready)), min(200, max(1, len(ready)))))
         force = st.checkbox("强制重新筛选（会重复消耗 API）", False, help="二次确认：这将覆盖已有缓存结果。")
         if force:
             st.warning("已勾选强制重跑，现有缓存将被覆盖。")
@@ -547,10 +450,10 @@ elif page == PAGES[6]:
                 bar.progress(index / max(total, 1))
                 box.json(stats)
 
-            stats = batch_abstract_screen(ready[:max_items], config, progress=progress, force=force)
+            stats = screen_candidates(config, max_items, progress=progress, force=force)
             st.success(str(stats))
         if not llm_configured():
-            st.warning("请先在 .env 中配置 MiMo/OpenAI 兼容接口。")
+            st.warning("请先在 .env 中配置 LLM/OpenAI 兼容接口。")
         record_table(
             records,
             ["id", "conference", "year", "title", "evidence_level", "combined_recall_score",
@@ -562,31 +465,16 @@ elif page == PAGES[6]:
 # =========================================================================
 else:
     st.subheader("最终结果与导出")
-    st.info("最终候选只来自标题、摘要、向量分数和 MiMo 标题摘要细筛；本流程不下载、不解析 PDF。")
+    st.info("最终候选只来自标题、摘要、向量分数和 LLM 标题摘要细筛；本流程不下载、不解析 PDF。")
     page_info(uses_mimo=False, has_cost=False, processing=0, completed=0, failed=0, can_resume=False)
 
     config = choose_config("export")
     if config:
         records = list_screening_records(config["id"])
-        include_decisions = {"纳入候选", "可能相关"}
-        final_candidates = [
-            r for r in records
-            if r.get("abstract_screen_decision") in include_decisions
-            or r.get("manual_decision") == "最终纳入"
-            or r.get("final_decision") == "最终纳入"
-        ]
-        excluded = [
-            r for r in records
-            if r.get("abstract_screen_decision") == "排除候选"
-            or r.get("manual_decision") == "最终排除"
-            or r.get("final_decision") == "最终排除"
-        ]
-        pending = [
-            r for r in records
-            if not r.get("abstract_screen_decision")
-            or r.get("abstract_screen_decision") == "待补摘要"
-            or r.get("manual_decision") == "人工待定"
-        ]
+        groups = decision_groups(records)
+        final_candidates = groups["included"] + groups["uncertain"]
+        excluded = groups["excluded"]
+        pending = groups["pending"] + groups["failed"] + groups["missing_abstract"]
 
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("粗筛记录", len(records))
@@ -602,7 +490,7 @@ else:
         )
 
         st.markdown("#### 单篇人工确认")
-        review_pool = final_candidates + [r for r in pending if r not in final_candidates]
+        review_pool = records
         if review_pool:
             labels = {f"[{r['id']}] {r['conference']} {r['year']} | {r['title'][:80]}": r for r in review_pool}
             label = st.selectbox("选择论文", list(labels), key="final_review_record")
@@ -611,14 +499,14 @@ else:
             with c5:
                 st.markdown(f"**标题：** {record['title']}")
                 st.markdown(f"**会议年份：** {record['conference']} {record['year']}")
-                st.markdown(f"**MiMo 结论：** {record.get('abstract_screen_decision') or '—'}")
+                st.markdown(f"**LLM 结论：** {record.get('abstract_screen_decision') or '—'}")
                 st.markdown(f"**相关性：** {record.get('relevance_score', 0)} / 5")
                 st.markdown(f"**置信度：** {record.get('confidence', 0)}")
                 if record.get("paper_url"):
                     st.link_button("打开论文页面", record["paper_url"])
             with c6:
                 st.text_area("摘要", record.get("abstract") or "摘要缺失", height=220, disabled=True)
-                st.text_area("MiMo 理由", record.get("abstract_reason") or "", height=120, disabled=True)
+                st.text_area("LLM 理由", record.get("abstract_reason") or "", height=120, disabled=True)
 
             decision = st.selectbox("人工最终结论", ["人工待定", "最终纳入", "最终排除"], index=0)
             reason = st.text_area("人工理由（可短写：为什么纳入/排除/待定）")

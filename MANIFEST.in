@@ -1,0 +1,5 @@
+include app.py build_vector_index.py source_native_enrichment.py .env.example
+recursive-include skills *.md *.yaml
+recursive-include examples *.yaml
+recursive-include tests *.py *.sql
+include requirements.txt
