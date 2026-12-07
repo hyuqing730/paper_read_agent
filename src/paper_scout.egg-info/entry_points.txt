@@ -1,0 +1,2 @@
+[console_scripts]
+paper-scout = paper_scout.cli:main
