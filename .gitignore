@@ -15,3 +15,9 @@ data/chroma_db/
 *.csv
 
 
+
+*.egg-info/
+build/
+dist/
+.ruff_cache/
+data/runs/
